@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "recipe": {
+    "name": "ocb-bridge-node",
+    "kind": "node",
+    "bootstrap": ["npm install"],
+    "build": [],
+    "test": ["npm run test"],
+    "start": "node bridge.js",
+    "port": 8080,
+    "readinessPath": "/health",
+    "evidence": ["Zero-dependency Node bridge; starts without secrets and reports them in /health"]
+  }
+}

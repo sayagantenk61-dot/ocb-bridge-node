@@ -345,6 +345,15 @@ function pipeStream(up, res, onDone) {
 
 // ────────────────────────────── handlers ──────────────────────────────
 
+// A missing secret must not stop the process: /health stays reachable (and says
+// why it is not ready) while every gated call fails closed.
+function configErrors() {
+  const e = [];
+  if (!CFG.apiKey) e.push('OPENCRABS_API_KEY is not configured');
+  if (!CFG.tokens.length) e.push('BRIDGE_CLIENT_TOKENS is not configured');
+  return e;
+}
+
 function modelsPayload() {
   return {
     object: 'list',
@@ -373,6 +382,10 @@ async function handleChat(req, res, t0) {
   }
 
   const wantsStream = payload.stream === true;
+  if (!CFG.apiKey) {
+    logLine('POST /v1/chat/completions -> 503 configuration_error');
+    return sendJson(res, 503, errObj('configuration_error', 'OPENCRABS_API_KEY is not configured'));
+  }
   if (CFG.forceModel && payload.model !== CFG.model) payload.model = CFG.model;
   if (wantsStream) {
     payload.stream_options = Object.assign({}, payload.stream_options, { include_usage: true });
@@ -461,8 +474,11 @@ function handle(req, res) {
 
   if (p === '/health' && method === 'GET') {
     const mu = process.memoryUsage();
+    const missing = configErrors();
     return sendJson(res, 200, {
-      ok: true,
+      ok: missing.length === 0,
+      ready: missing.length === 0,
+      missing,
       bridge: 'ocb-bridge-node',
       model: CFG.model,
       upstream: CFG.upstream,
@@ -514,15 +530,9 @@ function handle(req, res) {
 // ────────────────────────────── main ──────────────────────────────
 
 function main() {
-  if (!CFG.apiKey) {
-    console.error('OPENCRABS_API_KEY is required');
-    process.exit(1);
-  }
-  if (!CFG.tokens.length) {
-    console.error('BRIDGE_CLIENT_TOKENS is required (tokengate fails closed)');
-    process.exit(1);
-  }
   rotateLog();
+  const missing = configErrors();
+  if (missing.length) logLine(`[bridge] WARN not ready: ${missing.join('; ')}`);
 
   const server = http.createServer((req, res) => {
     try { handle(req, res); } catch (e) {

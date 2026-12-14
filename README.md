@@ -15,7 +15,7 @@ Designed to run in a 1 GB container: streaming pipes, capped request body,
 
 | Feature | Behaviour |
 |---|---|
-| **tokengate** | every `/v1/*` and `/usage` call needs `Authorization: Bearer <BRIDGE_CLIENT_TOKENS>`. Missing/wrong → `401` + `WWW-Authenticate`. Fails closed when no token is configured. Constant-time compare. |
+| **tokengate** | every `/v1/*` and `/usage` call needs `Authorization: Bearer <BRIDGE_CLIENT_TOKENS>`. Missing/wrong → `401` + `WWW-Authenticate`. Fails closed when no token is configured. Constant-time compare. A missing secret never kills the process: `/health` answers `200` with `ok:false` + `missing:[…]`, gated calls stay `401`, chat is `503 configuration_error`. |
 | **token budget** | rolling-window spend cap (`BRIDGE_TOKEN_BUDGET` tokens per `BRIDGE_BUDGET_WINDOW_MS`). Usage is read from the upstream `usage.total_tokens` (non-stream) or the final SSE chunk (stream — `stream_options.include_usage` is added automatically). Over budget → `429 token_budget_exceeded` + `Retry-After` seconds until the window frees up. State persisted to `BRIDGE_STATE_FILE`. |
 | **rate limit** | optional `BRIDGE_RPM` requests/minute → `429 rate_limited`. |
 | **concurrency** | upstream slot semaphore (`BRIDGE_MAX_CONCURRENCY`) with bounded wait queue (`BRIDGE_QUEUE_MAX`) → `429 bridge_busy`. |
@@ -27,7 +27,7 @@ Designed to run in a 1 GB container: streaming pipes, capped request body,
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| GET | `/health` | no | ok, model, rss_mb, inflight, budget snapshot |
+| GET | `/health` | no | `ok`/`ready` + `missing` config keys, model, rss_mb, inflight, budget snapshot |
 | GET | `/v1/models` | yes | local list (no upstream call) |
 | GET | `/v1/models/:id` | yes | 404 unless `id == BRIDGE_MODEL` |
 | POST | `/v1/chat/completions` | yes | stream + non-stream |

@@ -195,8 +195,24 @@ async function main() {
   } finally {
     bridge.kill('SIGTERM');
     up.srv.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
   }
+
+  // ── missing-secrets mode: boots, /health says why, gated calls fail closed ──
+  const port3 = await freePort();
+  const bare = startBridge({
+    BRIDGE_PORT: String(port3), BRIDGE_HOST: '127.0.0.1',
+    OPENCRABS_API_KEY: '', BRIDGE_CLIENT_TOKENS: '',
+    BRIDGE_STATE_FILE: path.join(tmp, 'usage3.json'),
+  });
+  try {
+    const h3 = await waitHealth(port3);
+    check('boots without secrets (health 200, ok=false)', h3.ok === false && h3.ready === false &&
+      h3.missing.length === 2, JSON.stringify(h3.missing));
+    const c3 = await req(port3, 'POST', '/v1/chat/completions', {
+      token: 'anything', body: { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'x' }] },
+    });
+    check('no client tokens -> 401 fail closed', c3.status === 401, `status=${c3.status}`);
+  } finally { bare.kill('SIGTERM'); fs.rmSync(tmp, { recursive: true, force: true }); }
 
   const failed = results.filter((x) => !x.ok);
   console.log(`\n${results.length - failed.length}/${results.length} PASS`);
