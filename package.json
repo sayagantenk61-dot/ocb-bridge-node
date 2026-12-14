@@ -1,0 +1,15 @@
+{
+  "name": "ocb-bridge-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Token-gated Node.js gateway between OpenAI-compatible clients and the OpenCrabs inference API",
+  "main": "bridge.js",
+  "scripts": {
+    "start": "node bridge.js",
+    "test": "node test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
