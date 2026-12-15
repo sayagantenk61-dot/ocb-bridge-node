@@ -8,7 +8,10 @@
  *
  * Features
  *   - tokengate : bearer-token auth for every /v1/* call (constant-time compare)
- *   - token budget: rolling-window spend cap, persisted to disk (429 + Retry-After)
+ *   - token budget: rolling-window spend cap on WEIGHTED tokens (cache reads are
+ *                   discounted, see BRIDGE_CACHE_READ_WEIGHT). Soft by default:
+ *                   over budget the bridge keeps serving and flags the response,
+ *                   so a long agent run is never killed by the gateway.
  *   - rate limit : optional requests-per-minute cap
  *   - concurrency: upstream slot semaphore + bounded wait queue
  *   - retry      : 429/5xx backoff honouring Retry-After, before the stream starts
@@ -31,6 +34,12 @@ const num = (v, d) => {
   return Number.isFinite(n) && n > 0 ? n : d;
 };
 
+// same as num() but 0 is a legal value (e.g. "ignore cache reads entirely")
+const num0 = (v, d) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : d;
+};
+
 const CFG = {
   port: num(process.env.BRIDGE_PORT || process.env.PORT, 8080),
   host: process.env.BRIDGE_HOST || '::',
@@ -41,12 +50,22 @@ const CFG = {
   context: num(process.env.BRIDGE_CONTEXT, 200000),
   tokens: (process.env.BRIDGE_CLIENT_TOKENS || process.env.BRIDGE_CLIENT_TOKEN || '')
     .split(',').map((s) => s.trim()).filter(Boolean),
-  budget: num(process.env.BRIDGE_TOKEN_BUDGET, 1000000),
+  budget: num(process.env.BRIDGE_TOKEN_BUDGET, 20000000),
   windowMs: num(process.env.BRIDGE_BUDGET_WINDOW_MS, 3600000),
+  // soft = serve past the cap and flag it (never kill an agent run);
+  // hard = answer 429 token_budget_exceeded (Retry-After set).
+  budgetMode: (process.env.BRIDGE_BUDGET_MODE || 'soft').toLowerCase(),
+  // cached prompt tokens are billed far below fresh ones upstream
+  cacheWeight: num0(process.env.BRIDGE_CACHE_READ_WEIGHT, 0.1),
+  cacheWriteWeight: num0(process.env.BRIDGE_CACHE_WRITE_WEIGHT, 1.25),
   rpm: num(process.env.BRIDGE_RPM, 0),
   maxConc: num(process.env.BRIDGE_MAX_CONCURRENCY, 4),
   queueMax: num(process.env.BRIDGE_QUEUE_MAX, 32),
   retries: num(process.env.BRIDGE_MAX_RETRIES, 3),
+  // upstream quota blips are transient: retry them separately with a longer
+  // budget so a running agent task is not killed by a momentary 429.
+  retries429: num(process.env.BRIDGE_RETRIES_429, 5),
+  retryWaitCapMs: num(process.env.BRIDGE_RETRY_WAIT_CAP_MS, 120000),
   maxBody: num(process.env.BRIDGE_MAX_BODY_BYTES, 16 * 1024 * 1024),
   stateFile: process.env.BRIDGE_STATE_FILE || '',
   logFile: process.env.BRIDGE_LOG_FILE || '',
@@ -78,7 +97,7 @@ class TokenBudget {
     this.file = file;
     this.limit = limit;
     this.windowMs = windowMs;
-    this.entries = []; // {t: epoch ms, n: tokens} sorted by t
+    this.entries = []; // {t: epoch ms, n: weighted tokens, r: raw tokens} sorted by t
     this.requests = 0;
     this._timer = null;
     this._load();
@@ -123,9 +142,17 @@ class TokenBudget {
     return n;
   }
 
-  add(n, now = Date.now()) {
-    if (!n || n < 0) return;
-    this.entries.push({ t: now, n });
+  rawUsed(now = Date.now()) {
+    this.prune(now);
+    let n = 0;
+    for (const e of this.entries) n += (e.r || 0);
+    return n;
+  }
+
+  // weighted = what the money actually costs; raw = what the provider counted
+  add(weighted, raw, now = Date.now()) {
+    if (!weighted && !raw) return;
+    this.entries.push({ t: now, n: weighted || 0, r: raw || 0 });
     this.requests += 1;
     this.prune(now);
     this._persist();
@@ -140,13 +167,19 @@ class TokenBudget {
   snapshot() {
     const now = Date.now();
     const used = this.used(now);
+    const rawUsed = this.rawUsed(now);
     return {
       used,
+      raw_used: rawUsed,
       limit: this.limit,
       remaining: Math.max(0, this.limit - used),
+      raw_remaining: Math.max(0, this.limit - rawUsed),
       window_ms: this.windowMs,
       reset_in_ms: Math.round(this.resetInMs(now)),
       requests: this.requests,
+      mode: CFG.budgetMode,
+      exceeded: used >= this.limit,
+      cache_read_weight: CFG.cacheWeight,
     };
   }
 }
@@ -260,6 +293,18 @@ function parseRetryAfter(h) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+// OpenCrabs puts the wait hint inside the JSON body (retry_after_s / quota.reset_at)
+function retryAfterFromBody(buf) {
+  try {
+    const o = JSON.parse(buf.toString('utf8'));
+    const e = o && o.error;
+    if (e && Number.isFinite(Number(e.retry_after_s))) return Number(e.retry_after_s);
+    if (e && e.quota && Number.isFinite(Number(e.quota.reset_in_s))) return Number(e.quota.reset_in_s);
+    if (o && o.quota && Number.isFinite(Number(o.quota.reset_in_s))) return Number(o.quota.reset_in_s);
+  } catch { /* not json */ }
+  return null;
+}
+
 // ────────────────────────────── upstream ──────────────────────────────
 
 function upstreamCall(bodyBuf, wantsStream) {
@@ -296,13 +341,32 @@ function collect(stream) {
   });
 }
 
+// Split the provider usage into what actually costs money and what the provider
+// merely counted. Cached prompt tokens are re-sent every turn (context grows),
+// but upstream bills them far below fresh tokens — counting them at full price
+// is what made the budget look "exhausted" while the real spend was a fraction.
+function usageMetrics(u) {
+  if (!u || typeof u !== 'object') return null;
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const prompt = num(u.prompt_tokens);
+  const completion = num(u.completion_tokens);
+  const cached = num(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens);
+  const cacheRead = num(u.cache_read_input_tokens) || num(u.cache_read_tokens) || cached;
+  const cacheWrite = num(u.cache_creation_input_tokens) || num(u.cache_write_tokens);
+  const total = num(u.total_tokens) || (prompt + completion);
+  const fresh = Math.max(0, prompt - cacheRead);
+  const weighted = Math.round(
+    fresh + completion + cacheWrite * CFG.cacheWriteWeight + cacheRead * CFG.cacheWeight,
+  );
+  return { prompt, completion, cacheRead, cacheWrite, total, weighted };
+}
+
 function usageFromJson(buf) {
   try {
     const o = JSON.parse(buf.toString('utf8'));
-    const u = o && o.usage;
-    if (u && Number.isFinite(u.total_tokens)) return u.total_tokens;
+    return usageMetrics(o && o.usage);
   } catch { /* ignore */ }
-  return 0;
+  return null;
 }
 
 function pipeStream(up, res, onDone) {
@@ -312,7 +376,7 @@ function pipeStream(up, res, onDone) {
     'x-accel-buffering': 'no',
   });
   let carry = '';
-  let tokens = 0;
+  let usage = null;
   up.on('data', (chunk) => {
     carry += chunk.toString('utf8');
     let idx;
@@ -324,9 +388,7 @@ function pipeStream(up, res, onDone) {
       if (!js || js === '[DONE]') continue;
       try {
         const o = JSON.parse(js);
-        if (o.usage && Number.isFinite(o.usage.total_tokens)) {
-          tokens = Math.max(tokens, o.usage.total_tokens);
-        }
+        if (o && o.usage) usage = o.usage;
       } catch { /* partial chunk, ignore */ }
     }
     if (carry.length > 1 << 20) carry = carry.slice(-8192);
@@ -334,12 +396,12 @@ function pipeStream(up, res, onDone) {
   });
   up.on('end', () => {
     res.end();
-    onDone(tokens);
+    onDone(usageMetrics(usage));
   });
   up.on('error', (e) => {
     logLine(`[stream] upstream error: ${e.message}`);
     res.destroy(e);
-    onDone(tokens);
+    onDone(usageMetrics(usage));
   });
 }
 
@@ -393,12 +455,18 @@ async function handleChat(req, res, t0) {
   const bodyBuf = Buffer.from(JSON.stringify(payload));
 
   const now = Date.now();
-  if (budget.used(now) >= CFG.budget) {
+  const overBudget = budget.used(now) >= CFG.budget;
+  if (overBudget && CFG.budgetMode === 'hard') {
     const retry = Math.max(1, Math.ceil(budget.resetInMs(now) / 1000));
     logLine(`POST /v1/chat/completions -> 429 token_budget_exceeded (retry ${retry}s)`);
     return sendJson(res, 429, errObj('token_budget_exceeded',
       `token budget ${CFG.budget} exhausted for this window`, { retry_after_s: retry }),
       { 'retry-after': String(retry) });
+  }
+  if (overBudget) {
+    // soft mode: never fail a running agent task because of our own meter —
+    // the real limit is upstream's quota. Keep serving, flag the response.
+    logLine(`[budget] weighted spend over cap (${budget.used(now)} >= ${CFG.budget}) — serving anyway (soft mode)`);
   }
   if (!rpmAllowed(now)) {
     logLine('POST /v1/chat/completions -> 429 rate_limited');
@@ -413,36 +481,43 @@ async function handleChat(req, res, t0) {
   }
 
   try {
-    const attempts = CFG.retries + 1;
+    const baseAttempts = CFG.retries + 1;      // for transport errors / 5xx
+    const maxAttempts = baseAttempts + CFG.retries429; // + extra attempts for 429
     let last = null;
-    for (let i = 1; i <= attempts; i++) {
+    let waitedMs = 0;
+    for (let i = 1; i <= maxAttempts; i++) {
       let up;
       try {
         up = await upstreamCall(bodyBuf, wantsStream);
       } catch (e) {
         last = { status: 502, ct: 'application/json',
           body: Buffer.from(JSON.stringify(errObj('upstream_unreachable', String(e.message || e)))) };
-        logLine(`[retry ${i}/${attempts}] transport: ${e.message}`);
-        if (i < attempts) { await sleep(backoffMs(i, null)); continue; }
-        break;
+        logLine(`[retry ${i}/${baseAttempts}] transport: ${e.message}`);
+        if (i >= baseAttempts) break;
+        await sleep(backoffMs(i, null));
+        continue;
       }
 
       if (up.statusCode >= 200 && up.statusCode < 300) {
         if (wantsStream) {
           logLine(`POST /v1/chat/completions -> ${up.statusCode} stream (${Date.now() - t0} ms) attempt ${i}`);
-          pipeStream(up, res, (tokens) => {
-            if (tokens) budget.add(tokens);
-            logLine(`[stream done] tokens=${tokens} (${Date.now() - t0} ms)`);
+          pipeStream(up, res, (m) => {
+            if (m) budget.add(m.weighted, m.total);
+            logLine(`[stream done] weighted=${m ? m.weighted : 0} raw=${m ? m.total : 0} ` +
+              `cache_read=${m ? m.cacheRead : 0} (${Date.now() - t0} ms)`);
           });
           return;
         }
         const buf = await collect(up);
-        const tokens = usageFromJson(buf);
-        if (tokens) budget.add(tokens);
-        logLine(`POST /v1/chat/completions -> ${up.statusCode} (${Date.now() - t0} ms) tokens=${tokens} attempt=${i}`);
+        const m = usageFromJson(buf);
+        if (m) budget.add(m.weighted, m.total);
+        logLine(`POST /v1/chat/completions -> ${up.statusCode} (${Date.now() - t0} ms) ` +
+          `weighted=${m ? m.weighted : 0} raw=${m ? m.total : 0} cache_read=${m ? m.cacheRead : 0} attempt=${i}`);
         res.writeHead(up.statusCode, {
           'content-type': up.headers['content-type'] || 'application/json',
           'content-length': buf.length,
+          'x-bridge-tokens-weighted': m ? String(m.weighted) : '0',
+          'x-bridge-tokens-raw': m ? String(m.total) : '0',
         });
         res.end(buf);
         return;
@@ -450,10 +525,20 @@ async function handleChat(req, res, t0) {
 
       const buf = await collect(up);
       last = { status: up.statusCode, ct: up.headers['content-type'], body: buf };
-      const retryable = up.statusCode === 429 || up.statusCode >= 500;
-      logLine(`[attempt ${i}/${attempts}] upstream ${up.statusCode}: ${buf.toString('utf8').slice(0, 160)}`);
-      if (!retryable || i === attempts) break;
-      await sleep(backoffMs(i, parseRetryAfter(up.headers['retry-after'])));
+      const is429 = up.statusCode === 429;
+      const retryable = is429 || up.statusCode >= 500;
+      logLine(`[attempt ${i}/${maxAttempts}] upstream ${up.statusCode}: ${buf.toString('utf8').slice(0, 160)}`);
+      if (!retryable) break;
+
+      // 429 (quota window) gets extra attempts; 5xx is capped by baseAttempts
+      const cap = is429 ? maxAttempts : baseAttempts;
+      if (i >= cap) break;
+      const hint = retryAfterFromBody(buf) || parseRetryAfter(up.headers['retry-after']);
+      const wait = Math.min(CFG.retryWaitCapMs, backoffMs(i, hint));
+      waitedMs += wait;
+      if (waitedMs > CFG.retryWaitCapMs) break;
+      logLine(`[retry] upstream ${up.statusCode}, waiting ${wait} ms (attempt ${i}/${cap})`);
+      await sleep(wait);
     }
 
     const out = last || { status: 502, ct: 'application/json',

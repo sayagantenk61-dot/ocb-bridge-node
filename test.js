@@ -45,6 +45,18 @@ function freePort() {
 }
 
 // ── fake upstream ──────────────────────────────────────────────────────
+// usage mirrors a cache-heavy agent turn: 1000 prompt tokens of which 800 are
+// cache reads, 5 completion tokens.
+const UPSTREAM_USAGE = {
+  prompt_tokens: 1000,
+  completion_tokens: 5,
+  total_tokens: 1005,
+  cache_read_input_tokens: 800,
+  prompt_tokens_details: { cached_tokens: 800 },
+};
+// weighted = (1000-800) + 5 + 800*0.1 = 285
+const EXPECTED_WEIGHTED = 285;
+
 const upstreamState = { calls: 0, fail429: 0, last: null, stream: false };
 
 function startUpstream() {
@@ -63,13 +75,15 @@ function startUpstream() {
         if (upstreamState.fail429 > 0) {
           upstreamState.fail429--;
           rs.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
-          rs.end(JSON.stringify({ error: { message: 'upstream rate limit', type: 'rate_limit' } }));
+          rs.end(JSON.stringify({
+            error: { message: 'upstream rate limit', type: 'rate_limit', retry_after_s: 1 },
+          }));
           return;
         }
         if (body && body.stream) {
           rs.writeHead(200, { 'content-type': 'text/event-stream' });
           rs.write('data: {"choices":[{"delta":{"content":"hi"}}],"usage":null}\n\n');
-          rs.write('data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":12}}\n\n');
+          rs.write(`data: {"choices":[],"usage":${JSON.stringify(UPSTREAM_USAGE)}}\n\n`);
           rs.write('data: [DONE]\n\n');
           rs.end();
           return;
@@ -78,7 +92,7 @@ function startUpstream() {
         rs.end(JSON.stringify({
           id: 'cmpl-test', object: 'chat.completion', model: body && body.model,
           choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 42 },
+          usage: UPSTREAM_USAGE,
         }));
       });
     });
@@ -118,15 +132,18 @@ async function main() {
     OPENCRABS_API_KEY: 'up-key-test',
     BRIDGE_CLIENT_TOKENS: 'client-token-abc',
     BRIDGE_MODEL: 'deepseek-v4.1-flash',
-    BRIDGE_TOKEN_BUDGET: '1000',
+    BRIDGE_TOKEN_BUDGET: '100000',
     BRIDGE_BUDGET_WINDOW_MS: '60000',
     BRIDGE_MAX_RETRIES: '2',
+    BRIDGE_RETRIES_429: '3',
+    BRIDGE_RETRY_WAIT_CAP_MS: '5000',
     BRIDGE_STATE_FILE: path.join(tmp, 'usage.json'),
   };
   const bridge = startBridge(env);
   try {
     const health = await waitHealth(port);
     check('health 200 without auth', health.ok === true && health.model === 'deepseek-v4.1-flash');
+    check('budget defaults to soft mode', health.budget.mode === 'soft', health.budget.mode);
 
     let r = await req(port, 'GET', '/v1/models');
     check('models without token -> 401', r.status === 401 && !!r.headers['www-authenticate']);
@@ -145,9 +162,14 @@ async function main() {
     check('upstream got OpenCrabs UA', upstreamState.last.headers['user-agent'] === 'OpenCrabs/0.3.82',
       upstreamState.last.headers['user-agent']);
     check('upstream got upstream key', upstreamState.last.headers.authorization === 'Bearer up-key-test');
+    check('response carries weighted token header', r.headers['x-bridge-tokens-weighted'] === String(EXPECTED_WEIGHTED),
+      `weighted=${r.headers['x-bridge-tokens-weighted']} raw=${r.headers['x-bridge-tokens-raw']}`);
 
     r = await req(port, 'GET', '/usage', { token: 'client-token-abc' });
-    check('usage counted 42 tokens', r.status === 200 && r.json.used === 42, JSON.stringify(r.json));
+    check('usage counted weighted tokens (cache discounted)', r.status === 200 && r.json.used === EXPECTED_WEIGHTED,
+      JSON.stringify(r.json));
+    check('usage keeps raw count separately', r.json.raw_used === UPSTREAM_USAGE.total_tokens,
+      `raw_used=${r.json.raw_used}`);
 
     // streaming
     r = await req(port, 'POST', '/v1/chat/completions', {
@@ -160,7 +182,7 @@ async function main() {
       upstreamState.last.body.stream_options.include_usage === true);
     await new Promise((res) => setTimeout(res, 150));
     r = await req(port, 'GET', '/usage', { token: 'client-token-abc' });
-    check('stream usage counted (42+12=54)', r.json.used === 54, JSON.stringify(r.json));
+    check('stream usage counted (weighted)', r.json.used === EXPECTED_WEIGHTED * 2, JSON.stringify(r.json));
 
     // retry: upstream 429 once, then 200
     upstreamState.fail429 = 1;
@@ -174,28 +196,48 @@ async function main() {
 
     const h2 = await req(port, 'GET', '/health');
     check('rss under 200MB', h2.json.rss_mb < 200, `rss=${h2.json.rss_mb}MB`);
-
-    // ── budget gate: separate bridge with a 50-token budget ──
-    const port2 = await freePort();
-    const b2 = startBridge(Object.assign({}, env, {
-      BRIDGE_PORT: String(port2),
-      BRIDGE_TOKEN_BUDGET: '50',
-      BRIDGE_STATE_FILE: path.join(tmp, 'usage2.json'),
-    }));
-    try {
-      await waitHealth(port2);
-      const body = { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'x' }] };
-      const a = await req(port2, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
-      const b = await req(port2, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
-      const c = await req(port2, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
-      check('budget: first two calls pass', a.status === 200 && b.status === 200, `${a.status},${b.status}`);
-      check('budget: third call gated 429', c.status === 429 && c.json.error.type === 'token_budget_exceeded' &&
-        Number(c.headers['retry-after']) >= 1, `status=${c.status} retry=${c.headers['retry-after']}`);
-    } finally { b2.kill('SIGTERM'); }
   } finally {
     bridge.kill('SIGTERM');
-    up.srv.close();
+    // NOTE: the fake upstream stays up — the budget bridges below still need it
   }
+
+  // ── soft budget: over cap but still served (never kill a running task) ──
+  const port2 = await freePort();
+  const b2 = startBridge(Object.assign({}, env, {
+    BRIDGE_PORT: String(port2),
+    BRIDGE_TOKEN_BUDGET: '50',
+    BRIDGE_STATE_FILE: path.join(tmp, 'usage2.json'),
+  }));
+  try {
+    await waitHealth(port2);
+    const body = { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'x' }] };
+    const a = await req(port2, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
+    const b = await req(port2, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
+    const c = await req(port2, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
+    check('soft budget: calls still served past cap', a.status === 200 && b.status === 200 && c.status === 200,
+      `${a.status},${b.status},${c.status}`);
+    const u2 = await req(port2, 'GET', '/usage', { token: 'client-token-abc' });
+    check('soft budget: usage flags exceeded', u2.json.exceeded === true && u2.json.mode === 'soft',
+      JSON.stringify(u2.json));
+  } finally { b2.kill('SIGTERM'); }
+
+  // ── hard budget: explicit 429 with Retry-After ──
+  const port2b = await freePort();
+  const b2b = startBridge(Object.assign({}, env, {
+    BRIDGE_PORT: String(port2b),
+    BRIDGE_TOKEN_BUDGET: '50',
+    BRIDGE_BUDGET_MODE: 'hard',
+    BRIDGE_STATE_FILE: path.join(tmp, 'usage2b.json'),
+  }));
+  try {
+    await waitHealth(port2b);
+    const body = { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'x' }] };
+    const a = await req(port2b, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
+    const c = await req(port2b, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
+    check('hard budget: first call passes', a.status === 200, `status=${a.status}`);
+    check('hard budget: later call gated 429', c.status === 429 && c.json.error.type === 'token_budget_exceeded' &&
+      Number(c.headers['retry-after']) >= 1, `status=${c.status} retry=${c.headers['retry-after']}`);
+  } finally { b2b.kill('SIGTERM'); }
 
   // ── missing-secrets mode: boots, /health says why, gated calls fail closed ──
   const port3 = await freePort();
@@ -212,7 +254,7 @@ async function main() {
       token: 'anything', body: { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'x' }] },
     });
     check('no client tokens -> 401 fail closed', c3.status === 401, `status=${c3.status}`);
-  } finally { bare.kill('SIGTERM'); fs.rmSync(tmp, { recursive: true, force: true }); }
+  } finally { bare.kill('SIGTERM'); up.srv.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 
   const failed = results.filter((x) => !x.ok);
   console.log(`\n${results.length - failed.length}/${results.length} PASS`);

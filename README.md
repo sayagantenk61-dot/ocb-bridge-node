@@ -16,10 +16,10 @@ Designed to run in a 1 GB container: streaming pipes, capped request body,
 | Feature | Behaviour |
 |---|---|
 | **tokengate** | every `/v1/*` and `/usage` call needs `Authorization: Bearer <BRIDGE_CLIENT_TOKENS>`. Missing/wrong → `401` + `WWW-Authenticate`. Fails closed when no token is configured. Constant-time compare. A missing secret never kills the process: `/health` answers `200` with `ok:false` + `missing:[…]`, gated calls stay `401`, chat is `503 configuration_error`. |
-| **token budget** | rolling-window spend cap (`BRIDGE_TOKEN_BUDGET` tokens per `BRIDGE_BUDGET_WINDOW_MS`). Usage is read from the upstream `usage.total_tokens` (non-stream) or the final SSE chunk (stream — `stream_options.include_usage` is added automatically). Over budget → `429 token_budget_exceeded` + `Retry-After` seconds until the window frees up. State persisted to `BRIDGE_STATE_FILE`. |
+| **token budget** | rolling-window spend cap measured on **weighted** tokens (`BRIDGE_TOKEN_BUDGET` per `BRIDGE_BUDGET_WINDOW_MS`). Weighted = fresh prompt + completion + cache_write×1.25 + cache_read×0.1, so a cache-heavy agent loop is not billed like fresh tokens; the provider's raw `total_tokens` is kept as `raw_used`. `BRIDGE_BUDGET_MODE=soft` (default) keeps serving past the cap and flags the response; `hard` answers `429 token_budget_exceeded` + `Retry-After`. State persisted to `BRIDGE_STATE_FILE`. |
 | **rate limit** | optional `BRIDGE_RPM` requests/minute → `429 rate_limited`. |
 | **concurrency** | upstream slot semaphore (`BRIDGE_MAX_CONCURRENCY`) with bounded wait queue (`BRIDGE_QUEUE_MAX`) → `429 bridge_busy`. |
-| **retry** | `429`/`5xx`/transport errors retried `BRIDGE_MAX_RETRIES` times with exponential backoff, honouring `Retry-After` (clamped 0.5–30 s). Retries happen before the response starts; a started stream is never replayed. |
+| **retry** | `429`/`5xx`/transport errors retried `BRIDGE_MAX_RETRIES` times with exponential backoff, honouring `Retry-After` (clamped 0.5–30 s). Upstream `429` gets `BRIDGE_RETRIES_429` extra attempts (wait hint from the header *or* the JSON body: `error.retry_after_s` / `quota.reset_in_s`), each wait capped by `BRIDGE_RETRY_WAIT_CAP_MS` so a short quota window is ridden out instead of failing the task. Retries happen before the response starts; a started stream is never replayed. |
 | **model pin** | requests for any other model are rewritten to `BRIDGE_MODEL` (`BRIDGE_FORCE_MODEL=0` disables). |
 | **streaming** | SSE passthrough with backpressure, usage parsed from the stream. |
 
@@ -46,12 +46,17 @@ Designed to run in a 1 GB container: streaming pipes, capped request body,
 | `BRIDGE_MODEL` | `deepseek-v4.1-flash` | model id served and forced |
 | `BRIDGE_CONTEXT` | `200000` | context length advertised by `/v1/models` |
 | `BRIDGE_CLIENT_TOKENS` | — (required) | comma-separated client bearer tokens |
-| `BRIDGE_TOKEN_BUDGET` | `1000000` | tokens per window |
+| `BRIDGE_TOKEN_BUDGET` | `20000000` | **weighted** tokens per window |
 | `BRIDGE_BUDGET_WINDOW_MS` | `3600000` | rolling window length |
+| `BRIDGE_BUDGET_MODE` | `soft` | `soft` = serve past the cap and flag it (never kills a running task); `hard` = `429 token_budget_exceeded` |
+| `BRIDGE_CACHE_READ_WEIGHT` | `0.1` | price multiplier for cache-read tokens in the weighted counter |
+| `BRIDGE_CACHE_WRITE_WEIGHT` | `1.25` | price multiplier for cache-write tokens in the weighted counter |
 | `BRIDGE_RPM` | `0` (off) | requests per minute cap |
 | `BRIDGE_MAX_CONCURRENCY` | `4` | upstream slots |
 | `BRIDGE_QUEUE_MAX` | `32` | max queued requests |
 | `BRIDGE_MAX_RETRIES` | `3` | retries on 429/5xx |
+| `BRIDGE_RETRIES_429` | `5` | extra attempts reserved for upstream `429` |
+| `BRIDGE_RETRY_WAIT_CAP_MS` | `120000` | cap for a single upstream-429 wait |
 | `BRIDGE_MAX_BODY_BYTES` | `16777216` | request body cap (413 above) |
 | `BRIDGE_STATE_FILE` | `""` | budget persistence path |
 | `BRIDGE_LOG_FILE` | `""` | optional log file (rotates at `BRIDGE_LOG_MAX_BYTES`) |
@@ -61,7 +66,7 @@ Designed to run in a 1 GB container: streaming pipes, capped request body,
 ## Run
 
 ```bash
-npm test                                  # 16 self-checks, fake upstream, no network
+npm test                                  # 23 self-checks, fake upstream, no network
 BRIDGE_PORT=8091 BRIDGE_HOST=127.0.0.1 \
 OPENCRABS_API_KEY=... BRIDGE_CLIENT_TOKENS=... node bridge.js
 ```
