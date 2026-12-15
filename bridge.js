@@ -58,6 +58,8 @@ const CFG = {
   // cached prompt tokens are billed far below fresh ones upstream
   cacheWeight: num0(process.env.BRIDGE_CACHE_READ_WEIGHT, 0.1),
   cacheWriteWeight: num0(process.env.BRIDGE_CACHE_WRITE_WEIGHT, 1.25),
+  // real-money cap per window, in USD (upstream usage.cost). 0 = disabled.
+  costBudget: num0(process.env.BRIDGE_COST_BUDGET_USD, 0),
   rpm: num(process.env.BRIDGE_RPM, 0),
   maxConc: num(process.env.BRIDGE_MAX_CONCURRENCY, 4),
   queueMax: num(process.env.BRIDGE_QUEUE_MAX, 32),
@@ -97,7 +99,7 @@ class TokenBudget {
     this.file = file;
     this.limit = limit;
     this.windowMs = windowMs;
-    this.entries = []; // {t: epoch ms, n: weighted tokens, r: raw tokens} sorted by t
+    this.entries = []; // {t: epoch ms, n: weighted tokens, r: raw tokens, c: usd cost} sorted by t
     this.requests = 0;
     this._timer = null;
     this._load();
@@ -149,10 +151,18 @@ class TokenBudget {
     return n;
   }
 
+  // real money spent inside the window (upstream usage.cost, USD)
+  costUsed(now = Date.now()) {
+    this.prune(now);
+    let n = 0;
+    for (const e of this.entries) n += (e.c || 0);
+    return n;
+  }
+
   // weighted = what the money actually costs; raw = what the provider counted
-  add(weighted, raw, now = Date.now()) {
-    if (!weighted && !raw) return;
-    this.entries.push({ t: now, n: weighted || 0, r: raw || 0 });
+  add(weighted, raw, cost = 0, now = Date.now()) {
+    if (!weighted && !raw && !cost) return;
+    this.entries.push({ t: now, n: weighted || 0, r: raw || 0, c: cost || 0 });
     this.requests += 1;
     this.prune(now);
     this._persist();
@@ -168,9 +178,14 @@ class TokenBudget {
     const now = Date.now();
     const used = this.used(now);
     const rawUsed = this.rawUsed(now);
+    const costUsed = this.costUsed(now);
     return {
       used,
       raw_used: rawUsed,
+      cost_usd: costUsed,
+      cost_limit_usd: CFG.costBudget,
+      cost_remaining_usd: CFG.costBudget > 0 ? Math.max(0, CFG.costBudget - costUsed) : null,
+      cost_exceeded: CFG.costBudget > 0 && costUsed >= CFG.costBudget,
       limit: this.limit,
       remaining: Math.max(0, this.limit - used),
       raw_remaining: Math.max(0, this.limit - rawUsed),
@@ -358,7 +373,10 @@ function usageMetrics(u) {
   const weighted = Math.round(
     fresh + completion + cacheWrite * CFG.cacheWriteWeight + cacheRead * CFG.cacheWeight,
   );
-  return { prompt, completion, cacheRead, cacheWrite, total, weighted };
+  // OpenCrabs reports the real charge in USD as usage.cost — ground truth.
+  // Preferred over the estimated weighted counter when present.
+  const cost = num(u.cost);
+  return { prompt, completion, cacheRead, cacheWrite, total, weighted, cost };
 }
 
 function usageFromJson(buf) {
@@ -455,18 +473,23 @@ async function handleChat(req, res, t0) {
   const bodyBuf = Buffer.from(JSON.stringify(payload));
 
   const now = Date.now();
-  const overBudget = budget.used(now) >= CFG.budget;
-  if (overBudget && CFG.budgetMode === 'hard') {
+  const snap = budget.snapshot();
+  const overBudget = snap.used >= CFG.budget;
+  const overCost = CFG.costBudget > 0 && snap.cost_usd >= CFG.costBudget;
+  if ((overBudget || overCost) && CFG.budgetMode === 'hard') {
     const retry = Math.max(1, Math.ceil(budget.resetInMs(now) / 1000));
-    logLine(`POST /v1/chat/completions -> 429 token_budget_exceeded (retry ${retry}s)`);
-    return sendJson(res, 429, errObj('token_budget_exceeded',
-      `token budget ${CFG.budget} exhausted for this window`, { retry_after_s: retry }),
-      { 'retry-after': String(retry) });
+    const type = overCost ? 'cost_budget_exceeded' : 'token_budget_exceeded';
+    const msg = overCost
+      ? `cost budget ${CFG.costBudget} USD exhausted for this window`
+      : `token budget ${CFG.budget} exhausted for this window`;
+    logLine(`POST /v1/chat/completions -> 429 ${type} (retry ${retry}s)`);
+    return sendJson(res, 429, errObj(type, msg, { retry_after_s: retry }), { 'retry-after': String(retry) });
   }
-  if (overBudget) {
+  if (overBudget || overCost) {
     // soft mode: never fail a running agent task because of our own meter —
     // the real limit is upstream's quota. Keep serving, flag the response.
-    logLine(`[budget] weighted spend over cap (${budget.used(now)} >= ${CFG.budget}) — serving anyway (soft mode)`);
+    logLine(`[budget] over cap (weighted=${snap.used}/${CFG.budget} cost_usd=${snap.cost_usd}` +
+      `${CFG.costBudget ? '/' + CFG.costBudget : ''}) — serving anyway (soft mode)`);
   }
   if (!rpmAllowed(now)) {
     logLine('POST /v1/chat/completions -> 429 rate_limited');
@@ -502,22 +525,24 @@ async function handleChat(req, res, t0) {
         if (wantsStream) {
           logLine(`POST /v1/chat/completions -> ${up.statusCode} stream (${Date.now() - t0} ms) attempt ${i}`);
           pipeStream(up, res, (m) => {
-            if (m) budget.add(m.weighted, m.total);
+            if (m) budget.add(m.weighted, m.total, m.cost);
             logLine(`[stream done] weighted=${m ? m.weighted : 0} raw=${m ? m.total : 0} ` +
-              `cache_read=${m ? m.cacheRead : 0} (${Date.now() - t0} ms)`);
+              `cache_read=${m ? m.cacheRead : 0} cost_usd=${m ? m.cost : 0} (${Date.now() - t0} ms)`);
           });
           return;
         }
         const buf = await collect(up);
         const m = usageFromJson(buf);
-        if (m) budget.add(m.weighted, m.total);
+        if (m) budget.add(m.weighted, m.total, m.cost);
         logLine(`POST /v1/chat/completions -> ${up.statusCode} (${Date.now() - t0} ms) ` +
-          `weighted=${m ? m.weighted : 0} raw=${m ? m.total : 0} cache_read=${m ? m.cacheRead : 0} attempt=${i}`);
+          `weighted=${m ? m.weighted : 0} raw=${m ? m.total : 0} cache_read=${m ? m.cacheRead : 0} ` +
+          `cost_usd=${m ? m.cost : 0} attempt=${i}`);
         res.writeHead(up.statusCode, {
           'content-type': up.headers['content-type'] || 'application/json',
           'content-length': buf.length,
           'x-bridge-tokens-weighted': m ? String(m.weighted) : '0',
           'x-bridge-tokens-raw': m ? String(m.total) : '0',
+          'x-bridge-cost-usd': m ? String(m.cost) : '0',
         });
         res.end(buf);
         return;

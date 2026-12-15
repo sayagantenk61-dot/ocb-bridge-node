@@ -53,6 +53,7 @@ const UPSTREAM_USAGE = {
   total_tokens: 1005,
   cache_read_input_tokens: 800,
   prompt_tokens_details: { cached_tokens: 800 },
+  cost: 0.00042, // OpenCrabs reports the real charge in USD
 };
 // weighted = (1000-800) + 5 + 800*0.1 = 285
 const EXPECTED_WEIGHTED = 285;
@@ -164,12 +165,17 @@ async function main() {
     check('upstream got upstream key', upstreamState.last.headers.authorization === 'Bearer up-key-test');
     check('response carries weighted token header', r.headers['x-bridge-tokens-weighted'] === String(EXPECTED_WEIGHTED),
       `weighted=${r.headers['x-bridge-tokens-weighted']} raw=${r.headers['x-bridge-tokens-raw']}`);
+    const chatHeaders = r.headers;
 
     r = await req(port, 'GET', '/usage', { token: 'client-token-abc' });
     check('usage counted weighted tokens (cache discounted)', r.status === 200 && r.json.used === EXPECTED_WEIGHTED,
       JSON.stringify(r.json));
     check('usage keeps raw count separately', r.json.raw_used === UPSTREAM_USAGE.total_tokens,
       `raw_used=${r.json.raw_used}`);
+    check('usage tracks real USD cost from upstream', r.json.cost_usd === UPSTREAM_USAGE.cost,
+      `cost_usd=${r.json.cost_usd}`);
+    check('response carries cost header', chatHeaders['x-bridge-cost-usd'] === String(UPSTREAM_USAGE.cost),
+      `x-bridge-cost-usd=${chatHeaders['x-bridge-cost-usd']}`);
 
     // streaming
     r = await req(port, 'POST', '/v1/chat/completions', {
@@ -238,6 +244,28 @@ async function main() {
     check('hard budget: later call gated 429', c.status === 429 && c.json.error.type === 'token_budget_exceeded' &&
       Number(c.headers['retry-after']) >= 1, `status=${c.status} retry=${c.headers['retry-after']}`);
   } finally { b2b.kill('SIGTERM'); }
+
+  // ── hard cost budget: real USD cap, 429 cost_budget_exceeded ──
+  const port2c = await freePort();
+  const b2c = startBridge(Object.assign({}, env, {
+    BRIDGE_PORT: String(port2c),
+    BRIDGE_TOKEN_BUDGET: '100000000',
+    BRIDGE_COST_BUDGET_USD: '0.0004', // upstream cost per call is 0.00042 → 2nd call must be gated
+    BRIDGE_BUDGET_MODE: 'hard',
+    BRIDGE_STATE_FILE: path.join(tmp, 'usage2c.json'),
+  }));
+  try {
+    await waitHealth(port2c);
+    const body = { model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'x' }] };
+    const a = await req(port2c, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
+    const c = await req(port2c, 'POST', '/v1/chat/completions', { token: 'client-token-abc', body });
+    check('hard cost budget: first call passes', a.status === 200, `status=${a.status}`);
+    check('hard cost budget: later call gated 429 cost_budget_exceeded',
+      c.status === 429 && c.json.error.type === 'cost_budget_exceeded', `status=${c.status} ${c.text.slice(0, 120)}`);
+    const u2c = await req(port2c, 'GET', '/usage', { token: 'client-token-abc' });
+    check('cost usage reported with limit', u2c.json.cost_usd > 0 && u2c.json.cost_limit_usd === 0.0004,
+      JSON.stringify(u2c.json));
+  } finally { b2c.kill('SIGTERM'); }
 
   // ── missing-secrets mode: boots, /health says why, gated calls fail closed ──
   const port3 = await freePort();

@@ -51,6 +51,7 @@ Designed to run in a 1 GB container: streaming pipes, capped request body,
 | `BRIDGE_BUDGET_MODE` | `soft` | `soft` = serve past the cap and flag it (never kills a running task); `hard` = `429 token_budget_exceeded` |
 | `BRIDGE_CACHE_READ_WEIGHT` | `0.1` | price multiplier for cache-read tokens in the weighted counter |
 | `BRIDGE_CACHE_WRITE_WEIGHT` | `1.25` | price multiplier for cache-write tokens in the weighted counter |
+| `BRIDGE_COST_BUDGET_USD` | `0` (off) | real-money cap per window, in USD, from upstream `usage.cost` |
 | `BRIDGE_RPM` | `0` (off) | requests per minute cap |
 | `BRIDGE_MAX_CONCURRENCY` | `4` | upstream slots |
 | `BRIDGE_QUEUE_MAX` | `32` | max queued requests |
@@ -66,7 +67,7 @@ Designed to run in a 1 GB container: streaming pipes, capped request body,
 ## Run
 
 ```bash
-npm test                                  # 23 self-checks, fake upstream, no network
+npm test                                  # 28 self-checks, fake upstream, no network
 BRIDGE_PORT=8091 BRIDGE_HOST=127.0.0.1 \
 OPENCRABS_API_KEY=... BRIDGE_CLIENT_TOKENS=... node bridge.js
 ```
@@ -87,3 +88,27 @@ ARTEX_LLM_BASE_URL=http://ocb-bridge.railway.internal:8080/v1
 ARTEX_LLM_MODEL=deepseek-v4.1-flash
 ARTEX_LLM_API_KEY=<one of BRIDGE_CLIENT_TOKENS>
 ```
+
+## Cost accounting (real money, not token guesses)
+
+OpenCrabs reports the actual charge for every call in `usage.cost` (USD):
+
+```json
+"usage": { "prompt_tokens": 15813, "completion_tokens": 16,
+           "prompt_tokens_details": { "cached_tokens": 15744 },
+           "cost": 1.972047e-05 }
+```
+
+The bridge records that value verbatim (`cost_usd` in `/usage`,
+`x-bridge-cost-usd` on the response) and can cap it with
+`BRIDGE_COST_BUDGET_USD`. Measured rates for `deepseek-v4.1-flash`:
+
+| Token class | Rate |
+|---|---|
+| fresh prompt | ~$0.0103 / 1M |
+| cache read | ~$0.0000 / 1M (effectively free) |
+| completion | ~$1.25 / 1M |
+
+Cache reads dominate an agent loop (the whole context is re-sent every turn) yet
+cost almost nothing — that is exactly why a raw `total_tokens` cap reports
+"exhausted" while the wallet barely moved.
